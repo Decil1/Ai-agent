@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+httpx
+sqlalchemy
+psycopg[binary]
+pypdf
+python-docx
+python-multipart
+pytest
