@@ -1,0 +1,74 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Job Agent</title>
+<style>:root{color-scheme:light dark}body{font:15px/1.5 system-ui;max-width:780px;margin:auto;padding:16px}
+input,select,button{font:inherit;padding:8px;margin:4px 4px 4px 0;border-radius:8px}label input{display:block;width:95%}
+button{cursor:pointer}article,details{border:1px solid #8886;border-radius:12px;padding:12px;margin:12px 0}
+h3,p{margin:4px 0}dialog{max-width:720px;width:90%}pre{white-space:pre-wrap}#warn{color:#d9480f}</style>
+<h1>Job Agent</h1>
+<details open><summary>Setup</summary>
+<label>Access token<input id="token" type="password"></label>
+<label>Your skills (comma separated)<input id="skills" placeholder="Excel, Power BI"></label>
+<label>Company boards<input id="boards" placeholder="greenhouse:slug, lever:slug"></label>
+<label>Resume (PDF, DOCX, TXT)<input id="resume" type="file" accept=".pdf,.docx,.txt"></label>
+<button id="save">Save</button></details>
+<button id="find">Find jobs</button><button id="top">Prepare top 3</button><p id="msg" role="status"></p><div id="jobs"></div>
+<dialog id="dlg"><p id="warn"></p><pre id="draft"></pre><button id="copy">Copy draft</button><a id="apply" target="_blank" rel="noopener">Open apply page</a> <button id="close">Close</button></dialog>
+<script>
+const $=id=>document.getElementById(id), post={method:'POST'};
+const STATUSES=['Discovered','Shortlisted','Preparing','Awaiting Approval','Submitted','Under Review','Interview','Assessment','Offer','Rejected','Withdrawn'];
+let state;
+const t=new URLSearchParams(location.hash.slice(1)).get('token');
+if(t){localStorage.token=t;history.replaceState(null,'','/')}
+$('token').value=localStorage.token||'';
+async function api(path,o={}){
+  const r=await fetch(path,{...o,headers:{Authorization:'Bearer '+(localStorage.token||''),...o.headers}});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.detail||r.statusText);
+  return d;
+}
+async function run(label,fn){
+  const lock=v=>document.querySelectorAll('button').forEach(b=>b.disabled=v);
+  $('msg').textContent=label+'…';lock(true);
+  try{$('msg').textContent=await fn()||'Ready'}catch(e){$('msg').textContent='Error: '+e.message}
+  lock(false);
+}
+function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.append(e);return e}
+const safe=u=>u.startsWith('https://')?u:'#';
+function show(a,url){$('warn').textContent=(a.warnings||[]).join(' · ');$('draft').textContent=a.documents;$('apply').href=safe(url);$('dlg').showModal()}
+async function load(){
+  const [p,jobs,apps]=await Promise.all(['/profile','/jobs','/applications'].map(u=>api(u)));
+  const by=Object.fromEntries(apps.map(a=>[a.job_id,a]));
+  state={p,jobs,by};
+  $('skills').value=p.skills.join(', ');$('boards').value=p.boards.join(', ');
+  $('jobs').replaceChildren();
+  for(const j of jobs){
+    const c=el('article','',$('jobs')), a=by[j.id];
+    el('h3',j.match.score+' · '+j.title,c);
+    el('p',j.company+' · '+j.location+(j.match.experience_ok?'':' · experience may not fit'),c);
+    el('p','Missing skills: '+(j.match.missing_skills.join(', ')||'none detected'),c);
+    const link=el('a','View job ',c);link.href=safe(j.url);link.target='_blank';link.rel='noopener';
+    if(a){
+      el('button','View draft',c).onclick=()=>show(a,j.url);
+      const s=el('select','',c);STATUSES.forEach(v=>el('option',v,s));s.value=a.status;
+      s.onchange=()=>run('Updating',async()=>{await api(`/applications/${a.id}?status=${encodeURIComponent(s.value)}`,{method:'PATCH'})});
+    }else el('button','Prepare',c).onclick=()=>run('Writing draft',async()=>{const d=await api(`/jobs/${j.id}/prepare`,post);await load();show(d,j.url)});
+  }
+}
+const list=s=>s.split(',').map(x=>x.trim()).filter(Boolean);
+$('token').onchange=()=>{localStorage.token=$('token').value.trim();run('Connecting',load)};
+$('save').onclick=()=>run('Saving',async()=>{
+  if(!state){await load();return 'Connected. Check settings, then save.'}
+  await api('/profile',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({skills:list($('skills').value),boards:list($('boards').value)})});
+  const f=$('resume').files[0];
+  if(f){const d=new FormData();d.append('file',f);await api('/resume',{method:'POST',body:d})}
+  await load();return 'Saved';
+});
+$('find').onclick=()=>run('Searching',async()=>{const r=await api('/discover',post);await load();return `${r.added} new jobs. ${r.errors.join(', ')}`});
+$('top').onclick=()=>run('Writing drafts',async()=>{
+  const todo=state.jobs.filter(j=>!state.by[j.id]&&j.match.score>=state.p.min_score).slice(0,3);
+  const r=await Promise.allSettled(todo.map(j=>api(`/jobs/${j.id}/prepare`,post)));
+  await load();return `${r.filter(x=>x.status==='fulfilled').length} of ${todo.length} drafts ready`;
+});
+$('copy').onclick=()=>navigator.clipboard.writeText($('draft').textContent);
+$('close').onclick=()=>$('dlg').close();
+if(localStorage.token)run('Loading',load);
+</script>
