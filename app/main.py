@@ -1,5 +1,8 @@
 import io, os, re, secrets
+from concurrent.futures import ThreadPoolExecutor
 import httpx
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse
 from docx import Document
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.security import HTTPBearer
@@ -23,6 +26,12 @@ def auth(cred=Depends(HTTPBearer())):
 
 Base.metadata.create_all(engine)
 app = FastAPI(title="AI Job Application Agent")
+app.add_middleware(GZipMiddleware)
+
+@app.get("/")
+def home():
+    return FileResponse(os.path.join(os.path.dirname(__file__), "static", "index.html"))
+
 api = {"dependencies": [Depends(auth)]}
 
 def get(s, key, default):
@@ -82,28 +91,34 @@ def upload(file: UploadFile):
 @app.post("/discover", **api)
 def discover():
     p, added, errors = profile(), 0, []
-    with httpx.Client(timeout=30) as client, Session() as s:
-        for board in p["boards"]:  # "greenhouse:slug" or "lever:slug"
+    with httpx.Client(timeout=30) as client, Session() as s, ThreadPoolExecutor(8) as pool:
+        def one(board):  # "greenhouse:slug" or "lever:slug"
             try:
                 source, slug = board.split(":", 1)
                 if source not in ("greenhouse", "lever") or not re.fullmatch(r"[\w-]+", slug):
                     raise ValueError("bad board")
-                found = jobs.fetch(source, slug, client)
+                return jobs.fetch(source, slug, client)
             except (httpx.HTTPError, ValueError, KeyError) as e:
                 errors.append(f"{board}: {type(e).__name__}")
-                continue
+                return []
+        seen = {u for (u,) in s.query(Job.url)}
+        for found in pool.map(one, p["boards"]):
             for j in found:
-                m = jobs.score(j, p)
-                if m["role_match"] and m["location_match"] and not s.query(Job).filter_by(url=j["url"]).first():
-                    s.add(Job(**j, match=m))
-                    s.commit()
+                if j["url"] in seen:
+                    continue
+                match = jobs.score(j, p)
+                if match["role_match"] and match["location_match"]:
+                    s.add(Job(**j, match=match))
+                    seen.add(j["url"])
                     added += 1
+        s.commit()
     return {"added": added, "errors": errors}
 
 @app.get("/jobs", **api)
 def list_jobs():
     with Session() as s:
-        return sorted((row(j) for j in s.query(Job)), key=lambda j: -j["match"]["score"])
+        found = [{k: v for k, v in row(j).items() if k != "description"} for j in s.query(Job)]
+    return sorted(found, key=lambda j: -j["match"]["score"])
 
 def check(output: str, resume: str, vocabulary: list) -> list:
     """Flags skills and numbers that are not in the resume. Not a full fact check."""
